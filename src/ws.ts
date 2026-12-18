@@ -2,7 +2,7 @@
  * WebSocket pub/sub client for LyEve CMS.
  *
  * Connects to /api/v1/ws/connect?topic=X for topic-based pub/sub messaging.
- * Supports auto-reconnect with exponential backoff.
+ * Supports auto-reconnect with exponential backoff and full jitter.
  */
 
 /**
@@ -24,6 +24,24 @@ const SUBPROTOCOL = "lyeve.v1";
  * without encoding.
  */
 const BEARER_SUBPROTOCOL_PREFIX = "lyeve.bearer.";
+
+/**
+ * How long a connection has to stay open before its close starts the backoff
+ * over. A server that accepts and then drops every connection would otherwise
+ * reset the count each time and never reach the attempt cap. The engine sends
+ * an ack on every new socket, so a first message proves nothing about
+ * stability and does not reset the count.
+ */
+const STABLE_CONNECTION_MS = 10_000;
+
+/**
+ * A policy close (1008) or an application close (4000 to 4999) refuses the
+ * connection on purpose, for example for an expired credential or a topic the
+ * caller may not read. Connecting again gets the same answer.
+ */
+function isPolicyClose(code: number): boolean {
+  return code === 1008 || (code >= 4000 && code <= 4999);
+}
 
 export type WSStatus =
   "idle" | "connecting" | "connected" | "disconnected" | "error";
@@ -53,6 +71,7 @@ export class WSClient {
   #mounted = false;
   #reconnectAttempts = 0;
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  #openedAt: number | null = null;
   #handlers = new Map<string, Set<EventHandler>>();
 
   constructor(config: WSClientConfig) {
@@ -105,7 +124,7 @@ export class WSClient {
 
     ws.onopen = () => {
       this.#setStatus("connected");
-      this.#reconnectAttempts = 0;
+      this.#openedAt = Date.now();
       this.lastError = null;
       this.#emit("open", {});
     };
@@ -126,8 +145,20 @@ export class WSClient {
 
     ws.onclose = (e: CloseEvent) => {
       this.#ws = null;
+      if (
+        this.#openedAt !== null &&
+        Date.now() - this.#openedAt >= STABLE_CONNECTION_MS
+      ) {
+        this.#reconnectAttempts = 0;
+      }
+      this.#openedAt = null;
       this.#emit("close", { code: e.code, reason: e.reason });
-      if (this.#mounted && e.code !== 1000) {
+      if (this.#mounted && isPolicyClose(e.code)) {
+        this.#setStatus("disconnected");
+        this.lastError = e.reason
+          ? `Closed by the server with code ${e.code}: ${e.reason}`
+          : `Closed by the server with code ${e.code}.`;
+      } else if (this.#mounted && e.code !== 1000) {
         this.#scheduleReconnect();
       } else if (!this.#mounted) {
         this.#setStatus("idle");
@@ -161,13 +192,15 @@ export class WSClient {
       this.lastError = `Max reconnect attempts (${max}) reached.`;
       return;
     }
-    this.#reconnectAttempts += 1;
     const base = this.#config.reconnectBaseDelay ?? 1000;
     const cap = this.#config.reconnectMaxDelay ?? 30000;
-    const delay = Math.min(
-      cap,
-      base * Math.pow(2, this.#reconnectAttempts - 1),
+    // Full jitter spreads the clients one server restart dropped across the
+    // window, so they do not all come back at the same instant.
+    const delay = Math.floor(
+      Math.random() *
+        Math.min(cap, base * Math.pow(2, this.#reconnectAttempts)),
     );
+    this.#reconnectAttempts += 1;
 
     this.#reconnectTimer = setTimeout(() => {
       if (this.#mounted) this.connect();
