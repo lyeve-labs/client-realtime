@@ -150,7 +150,7 @@ refuses an `Origin` outside its CORS allowlist.
 
 - `connect()` / `close()`. Manage connection lifecycle
 - `on(event, handler)` / `off(event, handler)`. Listen for `message`, `error`, `open`, `close`
-- Auto-reconnects on disconnect (configurable attempts/delay)
+- Auto-reconnects on disconnect with jittered exponential backoff (configurable attempts/delay). A policy close (1008, or a code from 4000 to 4999) stops it, sets `status` to `disconnected` and puts the code in `lastError`.
 
 ### SSEClient
 
@@ -161,7 +161,7 @@ refuses an `Origin` outside its CORS allowlist.
 - `connect()` / `disconnect()`. Manage connection lifecycle
 - Optional filter: `schemas` and/or `topics`
 - `onEvent(event)` receives a `RealtimeEvent`: the payload's fields plus `topic`
-- Auto-reconnects with exponential backoff
+- Auto-reconnects with jittered exponential backoff. A stream refused with HTTP 401, 403 or 404 stops it, sets `status` to `disconnected` and puts the status in `lastError`.
 - `events` buffer (capped at 200), `latestEvent`, `status`, `lastError`
 
 ## Local development

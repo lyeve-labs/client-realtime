@@ -49,6 +49,24 @@ const CATCH_ALL_TOPIC = "*";
 
 const MAX_EVENT_BUFFER = 200;
 
+/**
+ * How long a stream has to stay open before its loss starts the backoff over,
+ * unless it delivered an event first. A server that accepts and then drops
+ * every stream would otherwise reset the count each time and never reach the
+ * attempt cap.
+ */
+const STABLE_CONNECTION_MS = 10_000;
+
+/**
+ * Statuses that refuse the stream for good: no credential or an expired one,
+ * a topic the caller may not read, or no stream at this address. Connecting
+ * again gets the same answer.
+ */
+const REFUSED_STATUSES = new Set([401, 403, 404]);
+
+/** EventSource.CLOSED, the state after the browser refused a response. */
+const EVENT_SOURCE_CLOSED = 2;
+
 export class SSEClient {
   status: SSEStatus = "idle";
   latestEvent: RealtimeEvent | null = null;
@@ -67,6 +85,8 @@ export class SSEClient {
   #onEvent: ((event: RealtimeEvent) => void) | undefined;
   #onStatusChange: ((status: SSEStatus) => void) | undefined;
   #endpoint: string;
+  #openedAt: number | null = null;
+  #generation = 0;
 
   constructor(config: {
     baseUrl: string;
@@ -93,6 +113,7 @@ export class SSEClient {
     this.#mounted = true;
     this.#clearReconnectTimer();
     this.#setStatus("connecting");
+    const generation = ++this.#generation;
 
     const topics = this.#topics();
     const url = new URL(this.#endpoint, this.#baseUrl);
@@ -103,7 +124,7 @@ export class SSEClient {
 
     es.onopen = () => {
       this.#setStatus("connected");
-      this.reconnectAttempts = 0;
+      this.#openedAt = Date.now();
       this.lastError = null;
     };
 
@@ -111,15 +132,42 @@ export class SSEClient {
     for (const topic of topics) es.addEventListener(topic, receive);
 
     es.onerror = () => {
+      // The browser closes the source itself only when it refused the
+      // response, for its status or its content type. A dropped network
+      // leaves it reconnecting.
+      const refused =
+        this.#openedAt === null && es.readyState === EVENT_SOURCE_CLOSED;
+      if (
+        this.#openedAt !== null &&
+        Date.now() - this.#openedAt >= STABLE_CONNECTION_MS
+      ) {
+        this.reconnectAttempts = 0;
+      }
+      this.#openedAt = null;
       es.close();
       this.#eventSource = null;
       this.#setStatus("error");
-      if (this.#mounted) this.#scheduleReconnect();
+      if (!this.#mounted) return;
+      if (!refused) {
+        this.#scheduleReconnect();
+        return;
+      }
+      void this.#refusedStatus(url.toString()).then((status) => {
+        if (generation !== this.#generation || !this.#mounted) return;
+        if (status !== null && REFUSED_STATUSES.has(status)) {
+          this.#setStatus("disconnected");
+          this.lastError = `Stream refused with HTTP ${status}.`;
+          return;
+        }
+        this.#scheduleReconnect();
+      });
     };
   }
 
   disconnect(): void {
     this.#mounted = false;
+    this.#generation += 1;
+    this.#openedAt = null;
     this.#clearReconnectTimer();
     this.#eventSource?.close();
     this.#eventSource = null;
@@ -148,8 +196,32 @@ export class SSEClient {
       return;
     const event: RealtimeEvent = { ...payload, topic: msg.type };
     this.latestEvent = event;
+    this.reconnectAttempts = 0;
+    // A new array per event on purpose: bindings detect the change by
+    // reference.
     this.events = [event, ...this.events].slice(0, MAX_EVENT_BUFFER);
     this.#onEvent?.(event);
+  }
+
+  /**
+   * EventSource does not expose the status of a response it refused, so a
+   * second request reads it. Only the status is read, and the body is
+   * dropped. A failed request answers null, which keeps the backoff going.
+   */
+  async #refusedStatus(url: string): Promise<number | null> {
+    const controller = new AbortController();
+    try {
+      const res = await fetch(url, {
+        credentials: "include",
+        headers: { Accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+      return res.status;
+    } catch {
+      return null;
+    } finally {
+      controller.abort();
+    }
   }
 
   #setStatus(s: SSEStatus): void {
@@ -163,11 +235,16 @@ export class SSEClient {
       this.lastError = `Max reconnect attempts (${this.#maxReconnectAttempts}) reached.`;
       return;
     }
-    this.reconnectAttempts += 1;
-    const delay = Math.min(
-      this.#reconnectBaseDelay * Math.pow(2, this.reconnectAttempts - 1),
-      this.#reconnectMaxDelay,
+    // Full jitter spreads the clients one server restart dropped across the
+    // window, so they do not all come back at the same instant.
+    const delay = Math.floor(
+      Math.random() *
+        Math.min(
+          this.#reconnectBaseDelay * Math.pow(2, this.reconnectAttempts),
+          this.#reconnectMaxDelay,
+        ),
     );
+    this.reconnectAttempts += 1;
     this.#reconnectTimer = setTimeout(() => {
       if (this.#mounted) this.connect();
     }, delay);
