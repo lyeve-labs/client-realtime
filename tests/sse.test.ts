@@ -600,4 +600,23 @@ describe("SSEClient", () => {
       expect(client.status).toBe("idle");
     });
   });
+
+  // event buffer
+
+  describe("event buffer", () => {
+    it("keeps the newest 200 events, newest first", () => {
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+      latestEs().simulateOpen();
+
+      for (let seq = 1; seq <= 205; seq++) {
+        latestEs().simulateMessage(JSON.stringify({ seq }));
+      }
+
+      expect(client.events).toHaveLength(200);
+      expect(client.events[0].seq).toBe(205);
+      expect(client.events[199].seq).toBe(6);
+      expect(client.latestEvent?.seq).toBe(205);
+    });
+  });
 });
