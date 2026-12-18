@@ -604,6 +604,17 @@ describe("SSEClient", () => {
   // event buffer
 
   describe("event buffer", () => {
+    it("replaces the events array on each event", () => {
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+      latestEs().simulateOpen();
+      const before = client.events;
+
+      latestEs().simulateMessage('{"seq":1}');
+
+      expect(client.events).not.toBe(before);
+    });
+
     it("keeps the newest 200 events, newest first", () => {
       const client = new SSEClient({ baseUrl });
       client.connect();

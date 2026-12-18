@@ -197,10 +197,9 @@ export class SSEClient {
     const event: RealtimeEvent = { ...payload, topic: msg.type };
     this.latestEvent = event;
     this.reconnectAttempts = 0;
-    this.events.unshift(event);
-    if (this.events.length > MAX_EVENT_BUFFER) {
-      this.events.length = MAX_EVENT_BUFFER;
-    }
+    // A new array per event on purpose: bindings detect the change by
+    // reference.
+    this.events = [event, ...this.events].slice(0, MAX_EVENT_BUFFER);
     this.#onEvent?.(event);
   }
 
