@@ -11,7 +11,7 @@ pnpm test         # verify everything works
 
 You'll need:
 
-- **Node 26.12.1**, the version `mise.toml` pins and CI runs
+- **Node 26.15.1**, the version `mise.toml` pins and CI runs
 - **pnpm 11.25.0** (the `packageManager` field pins it)
 
 pnpm is the only package manager for working on this repository. The published
