@@ -2,5 +2,9 @@ allowBuilds:
   esbuild: true
 minimumReleaseAgeStrict: true
 overrides:
+  # GHSA-p4f5-76q4-ffq7, a critical Vite advisory before 8.3.7: a dev server
+  # exposed to the network runs code a request sends. vitest 4 accepts any
+  # Vite 8, so the override only raises the floor.
+  vite: ^8.3.8
   # GHSA-g7r4-m6w7-qqqr: tsup 8 asks for esbuild 0.27, and the fix is in 0.28.1.
   esbuild: ^0.28.2
