@@ -11,6 +11,7 @@ class MockEventSource {
   static CLOSED = 2;
 
   url: string;
+  createdAt = Date.now();
   readyState = MockEventSource.CONNECTING;
   onopen: ((e: Event) => void) | null = null;
   onmessage: ((e: MessageEvent<string>) => void) | null = null;
@@ -57,6 +58,12 @@ class MockEventSource {
   simulateError(): void {
     this.onerror?.(new Event("error"));
   }
+
+  /** Simulate the browser refusing the response, which closes the source. */
+  simulateRefusal(): void {
+    this.readyState = MockEventSource.CLOSED;
+    this.onerror?.(new Event("error"));
+  }
 }
 
 // Tests
@@ -75,6 +82,7 @@ describe("SSEClient", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -388,6 +396,7 @@ describe("SSEClient", () => {
 
   describe("reconnection", () => {
     it("reconnects with exponential backoff on error", () => {
+      vi.spyOn(Math, "random").mockReturnValue(0.5);
       const client = new SSEClient({
         baseUrl,
         options: {
@@ -398,18 +407,18 @@ describe("SSEClient", () => {
       client.connect();
       latestEs().simulateOpen();
 
-      // First failure > reconnect after ~100ms
+      // First failure: half of the 100 ms window
       latestEs().simulateError();
-      vi.advanceTimersByTime(99);
+      vi.advanceTimersByTime(49);
       expect(MockEventSource.instances.length).toBe(1);
-      vi.advanceTimersByTime(2);
+      vi.advanceTimersByTime(1);
       expect(MockEventSource.instances.length).toBe(2);
 
-      // Second failure > reconnect after ~200ms
+      // Second failure: half of the 200 ms window
       latestEs().simulateError();
-      vi.advanceTimersByTime(199);
+      vi.advanceTimersByTime(99);
       expect(MockEventSource.instances.length).toBe(2);
-      vi.advanceTimersByTime(2);
+      vi.advanceTimersByTime(1);
       expect(MockEventSource.instances.length).toBe(3);
     });
 
@@ -438,7 +447,7 @@ describe("SSEClient", () => {
       expect(client.lastError).toBe("Max reconnect attempts (2) reached.");
     });
 
-    it("resets reconnectAttempts on successful reconnection", () => {
+    it("keeps reconnectAttempts when a reconnection opens", () => {
       const client = new SSEClient({
         baseUrl,
         options: { reconnectBaseDelay: 10 },
@@ -446,13 +455,179 @@ describe("SSEClient", () => {
       client.connect();
       latestEs().simulateOpen();
 
-      // Fail once
       latestEs().simulateError();
       vi.advanceTimersByTime(100);
 
-      // Reconnect succeeds
       latestEs().simulateOpen();
+      expect(client.reconnectAttempts).toBe(1);
+    });
+
+    it("resets reconnectAttempts once a reconnection delivers an event", () => {
+      const client = new SSEClient({
+        baseUrl,
+        options: { reconnectBaseDelay: 10 },
+      });
+      client.connect();
+      latestEs().simulateOpen();
+
+      latestEs().simulateError();
+      vi.advanceTimersByTime(100);
+      latestEs().simulateOpen();
+      latestEs().simulateMessage('{"action":"create"}');
+
       expect(client.reconnectAttempts).toBe(0);
+    });
+
+    it("resets reconnectAttempts when a stream that stayed open drops", () => {
+      const client = new SSEClient({
+        baseUrl,
+        options: { maxReconnectAttempts: 2 },
+      });
+      client.connect();
+
+      for (let i = 0; i < 5; i++) {
+        latestEs().simulateOpen();
+        vi.advanceTimersByTime(10_000);
+        latestEs().simulateError();
+        vi.advanceTimersByTime(30_000);
+      }
+
+      expect(MockEventSource.instances).toHaveLength(6);
+      expect(client.status).toBe("connecting");
+    });
+
+    it("stops at the attempt cap when the server accepts and then drops every stream", () => {
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+
+      for (let i = 0; i < 30; i++) {
+        latestEs().simulateOpen();
+        latestEs().simulateError();
+        vi.advanceTimersByTime(30_000);
+      }
+
+      expect(MockEventSource.instances).toHaveLength(11);
+      expect(client.status).toBe("disconnected");
+      expect(client.lastError).toBe("Max reconnect attempts (10) reached.");
+    });
+
+    it("spreads clients that lost their stream together across the backoff window", () => {
+      const clients = Array.from({ length: 100 }, () => {
+        const client = new SSEClient({ baseUrl });
+        client.connect();
+        latestEs().simulateOpen();
+        return client;
+      });
+      const droppedAt = Date.now();
+      for (const es of [...MockEventSource.instances]) es.simulateError();
+
+      vi.advanceTimersByTime(1000);
+
+      const delays = MockEventSource.instances
+        .slice(clients.length)
+        .map((es) => es.createdAt - droppedAt);
+      expect(delays).toHaveLength(100);
+      expect(Math.max(...delays)).toBeLessThan(1000);
+      expect(new Set(delays).size).toBeGreaterThan(80);
+    });
+
+    it.each([401, 403, 404])(
+      "stops at once when the stream is refused with HTTP %i",
+      async (status) => {
+        const fetchMock = vi.fn().mockResolvedValue({ status });
+        vi.stubGlobal("fetch", fetchMock);
+        const client = new SSEClient({ baseUrl });
+        client.connect();
+
+        latestEs().simulateRefusal();
+        await vi.advanceTimersByTimeAsync(100_000);
+
+        expect(fetchMock).toHaveBeenCalledWith(
+          "http://localhost:3002/api/v1/realtime/events?topic=*",
+          expect.objectContaining({ credentials: "include" }),
+        );
+        expect(MockEventSource.instances).toHaveLength(1);
+        expect(client.status).toBe("disconnected");
+        expect(client.lastError).toBe(`Stream refused with HTTP ${status}.`);
+      },
+    );
+
+    it("keeps backing off when a refusal is temporary", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 429 }));
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+
+      latestEs().simulateRefusal();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(MockEventSource.instances).toHaveLength(2);
+    });
+
+    it("keeps backing off when the status cannot be read", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("cors")));
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+
+      latestEs().simulateRefusal();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(MockEventSource.instances).toHaveLength(2);
+    });
+
+    it("reads no status after a dropped network", () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+
+      latestEs().simulateError();
+      vi.advanceTimersByTime(1000);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(MockEventSource.instances).toHaveLength(2);
+    });
+
+    it("schedules nothing when disconnected while reading a refusal", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 503 }));
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+
+      latestEs().simulateRefusal();
+      client.disconnect();
+      await vi.advanceTimersByTimeAsync(100_000);
+
+      expect(MockEventSource.instances).toHaveLength(1);
+      expect(client.status).toBe("idle");
+    });
+  });
+
+  // event buffer
+
+  describe("event buffer", () => {
+    it("replaces the events array on each event", () => {
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+      latestEs().simulateOpen();
+      const before = client.events;
+
+      latestEs().simulateMessage('{"seq":1}');
+
+      expect(client.events).not.toBe(before);
+    });
+
+    it("keeps the newest 200 events, newest first", () => {
+      const client = new SSEClient({ baseUrl });
+      client.connect();
+      latestEs().simulateOpen();
+
+      for (let seq = 1; seq <= 205; seq++) {
+        latestEs().simulateMessage(JSON.stringify({ seq }));
+      }
+
+      expect(client.events).toHaveLength(200);
+      expect(client.events[0].seq).toBe(205);
+      expect(client.events[199].seq).toBe(6);
+      expect(client.latestEvent?.seq).toBe(205);
     });
   });
 });

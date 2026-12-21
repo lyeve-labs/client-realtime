@@ -11,6 +11,7 @@ class MockWebSocket {
   static CLOSED = 3;
 
   url: string;
+  createdAt = Date.now();
   protocols: string | string[] | undefined;
   readyState = MockWebSocket.CONNECTING;
   onopen: ((e: Event) => void) | null = null;
@@ -335,5 +336,87 @@ describe("WSClient", () => {
       vi.advanceTimersByTime(100_000);
       expect(MockWebSocket.instances.length).toBe(1);
     });
+  });
+
+  // reconnect policy
+
+  describe("reconnect policy", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    it("spreads clients that lost their connection together across the backoff window", () => {
+      const clients = Array.from({ length: 100 }, () =>
+        createWSClient({ baseUrl }),
+      );
+      for (const client of clients) {
+        client.connect();
+        latestWs().simulateOpen();
+      }
+      const closedAt = Date.now();
+      for (const ws of [...MockWebSocket.instances]) {
+        ws.simulateClose(1006, "server restart");
+      }
+
+      vi.advanceTimersByTime(1000);
+
+      const delays = MockWebSocket.instances
+        .slice(100)
+        .map((ws) => ws.createdAt - closedAt);
+      expect(delays).toHaveLength(100);
+      expect(Math.max(...delays)).toBeLessThan(1000);
+      expect(new Set(delays).size).toBeGreaterThan(80);
+    });
+
+    it("stops at the attempt cap when the server accepts and then drops every connection", () => {
+      const client = createWSClient({ baseUrl });
+      client.connect();
+
+      for (let i = 0; i < 30; i++) {
+        latestWs().simulateOpen();
+        latestWs().simulateClose(1011, "internal error");
+        vi.advanceTimersByTime(30_000);
+      }
+
+      expect(MockWebSocket.instances).toHaveLength(11);
+      expect(client.status).toBe("disconnected");
+      expect(client.lastError).toBe("Max reconnect attempts (10) reached.");
+    });
+
+    it("starts the backoff over after a connection stayed open", () => {
+      const client = createWSClient({ baseUrl, maxReconnectAttempts: 2 });
+      client.connect();
+
+      for (let i = 0; i < 5; i++) {
+        latestWs().simulateOpen();
+        vi.advanceTimersByTime(10_000);
+        latestWs().simulateClose(1006, "dropped");
+        vi.advanceTimersByTime(30_000);
+      }
+
+      expect(MockWebSocket.instances).toHaveLength(6);
+      expect(client.status).toBe("connecting");
+    });
+
+    it.each([1008, 4000, 4401, 4999])(
+      "stops at once on policy close %i and reports it",
+      (code) => {
+        const client = createWSClient({ baseUrl });
+        const onClose = vi.fn();
+        client.on("close", onClose);
+        client.connect();
+        latestWs().simulateOpen();
+
+        latestWs().simulateClose(code, "token expired");
+        vi.advanceTimersByTime(100_000);
+
+        expect(MockWebSocket.instances).toHaveLength(1);
+        expect(onClose).toHaveBeenCalledWith({ code, reason: "token expired" });
+        expect(client.status).toBe("disconnected");
+        expect(client.lastError).toBe(
+          `Closed by the server with code ${code}: token expired`,
+        );
+      },
+    );
   });
 });

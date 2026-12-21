@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+### Changed
+- **Breaking:** a WebSocket closed with code 1008 or a code from 4000 to 4999, and an event stream refused with HTTP 401, 403 or 404, stop reconnecting. A client the server refuses used to retry until it reached the cap.
+- Reconnects wait a random share of the backoff window, so clients dropped together come back spread out. The attempt count starts over only once a connection stayed open for ten seconds, or once the event stream delivered an event, so a server that accepts and then drops every connection reaches the cap.
+- The package is developed, tested and built on Node 26.15.1. It still supports Node 24 or later for the people who install it, and its built output is unchanged.
+
+### Security
+- The development tools moved past the Vite dev server advisory. None of them ships in the package.
+
 ## [0.2.1] - 2026-10-22
 
 ### Changed
